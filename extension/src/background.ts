@@ -1107,7 +1107,35 @@ function onDebuggerEvent(source: chrome.debugger.DebuggerSession, method: string
   })
 }
 
-function onDebuggerDetach(source: chrome.debugger.Debuggee, reason: `${chrome.debugger.DetachReason}`): void {
+async function tryRecoverTargetClosedDetach(tabId: number, tab: TabInfo): Promise<boolean> {
+  try {
+    await chrome.tabs.get(tabId)
+  } catch {
+    logger.debug('Debugger detach target_closed: tab no longer exists, forwarding detach:', tabId)
+    return false
+  }
+
+  logger.warn(
+    `RECOVER: debugger detached with target_closed but tab still exists; removing restricted iframes and reattaching tabId=${tabId}`,
+  )
+
+  try {
+    await removeRestrictedIframes(tabId)
+    await sleep(50)
+    await attachTab(tabId, {
+      skipAttachedEvent: true,
+      sessionIdOverride: tab.sessionId,
+      attachOrderOverride: tab.attachOrder,
+    })
+    logger.warn(`RECOVERED: reattached debugger after target_closed detach tabId=${tabId}`)
+    return true
+  } catch (error) {
+    logger.warn('RECOVERY FAILED: could not reattach after target_closed detach:', tabId, error)
+    return false
+  }
+}
+
+async function onDebuggerDetach(source: chrome.debugger.Debuggee, reason: `${chrome.debugger.DetachReason}`): Promise<void> {
   const tabId = source.tabId
   if (!tabId || !store.getState().tabs.has(tabId)) {
     logger.debug('Ignoring debugger detach event for untracked tab:', tabId)
@@ -1122,6 +1150,13 @@ function onDebuggerDetach(source: chrome.debugger.Debuggee, reason: `${chrome.de
   logger.warn(`DISCONNECT: onDebuggerDetach tabId=${tabId} reason=${reason}`)
 
   const tab = store.getState().tabs.get(tabId)
+  if (tab && reason === 'target_closed') {
+    const recovered = await tryRecoverTargetClosedDetach(tabId, tab)
+    if (recovered) {
+      return
+    }
+  }
+
   if (tab) {
     sendMessage({
       method: 'forwardCDPEvent',
@@ -1149,6 +1184,12 @@ function onDebuggerDetach(source: chrome.debugger.Debuggee, reason: `${chrome.de
 type AttachTabResult = {
   targetInfo: Protocol.Target.TargetInfo
   sessionId: string
+}
+
+type AttachTabOptions = {
+  skipAttachedEvent?: boolean
+  sessionIdOverride?: string
+  attachOrderOverride?: number
 }
 
 // Remove chrome-extension:// iframes from the page DOM before attaching the debugger.
@@ -1210,7 +1251,7 @@ async function removeRestrictedIframes(tabId: number): Promise<number> {
 
 async function attachTab(
   tabId: number,
-  { skipAttachedEvent = false }: { skipAttachedEvent?: boolean } = {},
+  { skipAttachedEvent = false, sessionIdOverride, attachOrderOverride }: AttachTabOptions = {},
 ): Promise<AttachTabResult> {
   const debuggee = { tabId }
   let debuggerAttached = false
@@ -1290,8 +1331,8 @@ async function attachTab(
       )
     }
 
-    const attachOrder = nextSessionId
-    const sessionId = `pw-tab-${tabSessionScope}-${nextSessionId++}`
+    const attachOrder = attachOrderOverride ?? nextSessionId
+    const sessionId = sessionIdOverride ?? `pw-tab-${tabSessionScope}-${nextSessionId++}`
 
     store.setState((state) => {
       const newTabs = new Map(state.tabs)
